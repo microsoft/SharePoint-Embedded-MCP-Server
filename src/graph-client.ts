@@ -16,6 +16,8 @@ import { AppError } from "./errors.js";
 import { parseRetryAfterMs } from "./http-client.js";
 import { readState, writeState } from "./state.js";
 import { applyProductUserAgent } from "./user-agent.js";
+import { MAX_FILE_BYTES, fileId, fileBytes, assertFileAccess } from "./tools/content-access.js";
+export { MAX_FILE_BYTES, fileId, fileBytes, assertFileAccess } from "./tools/content-access.js";
 import type {
   ApplicationPermissionGrant,
   Container,
@@ -98,8 +100,8 @@ function graphErrorForStatus(status: number, errorBody: string, retryAfter?: str
       suggestion: "Verify identifiers such as containerTypeId, containerId, driveId, or itemId.",
     });
   }
-  if (status === 409) {
-    return new AppError("CONFLICT", `Graph API conflict (409): ${errorBody}`, {
+  if (status === 409 || status === 412) {
+    return new AppError("CONFLICT", `Graph API conflict (${status}): ${errorBody}`, {
       status,
       safeMessage: "Microsoft Graph reported a conflict.",
       suggestion: "Refresh the resource state and retry.",
@@ -141,11 +143,13 @@ async function graphRequest<T>(
   customHeaders?: Record<string, string>,
   getToken: () => Promise<string> = getAccessToken,
   baseUrl: string = GRAPH_BASE,
+  beforeRequest?: () => void,
 ): Promise<T> {
   const url = `${baseUrl}${path}`;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const token = await getToken();
+    beforeRequest?.();
 
     const baseHeaders: Record<string, string> = {
       Authorization: `Bearer ${token}`,
@@ -156,8 +160,8 @@ async function graphRequest<T>(
     const headers = applyProductUserAgent({ ...baseHeaders, ...customHeaders });
 
     const options: RequestInit = { method, headers };
-    if (body && (method === "POST" || method === "PUT" || method === "PATCH")) {
-      options.body = typeof body === "string" ? body : JSON.stringify(body);
+    if (body !== undefined && (method === "POST" || method === "PUT" || method === "PATCH")) {
+      options.body = body instanceof Uint8Array ? Buffer.from(body) : typeof body === "string" ? body : JSON.stringify(body);
     }
 
     log(`${method} ${path} (attempt ${attempt + 1})`);
@@ -1148,10 +1152,110 @@ export async function getCustomProperties(
 
 // ─── Drive / Content Operations ─────────────────────────────────────────────
 
-export async function getContainerDrive(containerId: string): Promise<Drive> {
+export async function getFileMetadata(driveId: string, itemId: string): Promise<DriveItem> {
+  return graphRequest("GET", `/drives/${fileId(driveId)}/items/${fileId(itemId)}`, undefined, undefined, getAccessToken, GRAPH_BASE, assertFileAccess);
+}
+
+export async function listFilePage(driveId: string, folderId?: string, nextLink?: string): Promise<GraphCollection<DriveItem>> {
+  const path = `/drives/${fileId(driveId)}/${folderId ? `items/${fileId(folderId)}` : "root"}/children`;
+  let requestPath = `${path}?$top=100`;
+  if (nextLink) {
+    let url: URL;
+    try { url = new URL(nextLink); } catch { throw new AppError("INVALID_ARGS", "Invalid continuation URL."); }
+    if (url.origin !== new URL(GRAPH_BASE).origin || url.pathname !== `/v1.0${path}` || url.username || url.password || url.hash) {
+      throw new AppError("INVALID_ARGS", "Continuation URL must identify the same Graph folder.");
+    }
+    requestPath = `${path}${url.search}`;
+  }
+  return graphRequest("GET", requestPath, undefined, undefined, getAccessToken, GRAPH_BASE, assertFileAccess);
+}
+
+export async function replaceFile(driveId: string, itemId: string, bytes: Buffer, etag: string): Promise<DriveItem> {
+  const normalized = etag.trim();
+  if (!normalized || normalized === "*" || /[\r\n]/.test(normalized)) throw new AppError("INVALID_ARGS", "A non-wildcard eTag is required.");
+  if (bytes.length > MAX_FILE_BYTES) throw new AppError("INVALID_ARGS", "File exceeds the 4 MiB transfer limit.");
+  const path = `/drives/${fileId(driveId)}/items/${fileId(itemId)}/content`;
+  const item = await getFileMetadata(driveId, itemId);
+  if (!item.file || item.folder) throw new AppError("INVALID_ARGS", "Target must be a file.");
+  return graphRequest("PUT", path, bytes, { "Content-Type": "application/octet-stream", "If-Match": normalized }, getAccessToken, GRAPH_BASE, assertFileAccess);
+}
+
+export async function deleteFile(driveId: string, itemId: string): Promise<void> {
+  const item = await getFileMetadata(driveId, itemId);
+  if (!item.file || item.folder) throw new AppError("INVALID_ARGS", "Target must be a file; folders cannot be deleted.");
+  return graphRequest("DELETE", `/drives/${fileId(driveId)}/items/${fileId(itemId)}`, undefined, undefined, getAccessToken, GRAPH_BASE, assertFileAccess);
+}
+
+export async function downloadFile(driveId: string, itemId: string): Promise<Buffer> {
+  let url = `${GRAPH_BASE}/drives/${fileId(driveId)}/items/${fileId(itemId)}/content`;
+  let attempt = 0;
+  for (let redirects = 0; redirects <= 5;) {
+    const token = redirects === 0 ? await getAccessToken() : undefined;
+    assertFileAccess();
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        redirect: "manual",
+        headers: redirects === 0 ? applyProductUserAgent({ Authorization: `Bearer ${token}` }) : {},
+      });
+    } catch {
+      if (attempt < MAX_RETRIES) {
+        await sleep(BASE_RETRY_DELAY_MS * Math.pow(2, attempt++));
+        continue;
+      }
+      throw new AppError("UPSTREAM", "Content download transport failed.");
+    }
+    if ((response.status === 429 || response.status >= 500) && attempt < MAX_RETRIES) {
+      const delay = parseRetryAfterMs(response.headers.get("Retry-After")) ?? BASE_RETRY_DELAY_MS * Math.pow(2, attempt);
+      attempt++;
+      await sleep(delay);
+      continue;
+    }
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("Location");
+      if (!location) throw new AppError("UPSTREAM", "Content redirect omitted its destination.");
+      let destination: URL;
+      try { destination = new URL(location, url); } catch { throw new AppError("UPSTREAM", "Invalid content redirect."); }
+      if (destination.protocol !== "https:" || destination.username || destination.password) throw new AppError("UPSTREAM", "Invalid content redirect.");
+      url = destination.href;
+      redirects++;
+      attempt = 0;
+      continue;
+    }
+    if (!response.ok) throw graphErrorForStatus(response.status, "Content download failed.");
+    assertFileAccess();
+    const reader = response.body?.getReader();
+    if (!reader) throw new AppError("UPSTREAM", "Content response has no body.");
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+      const declared = Number(response.headers.get("Content-Length"));
+      if (declared > MAX_FILE_BYTES) throw new AppError("INVALID_ARGS", "File exceeds the 4 MiB transfer limit.");
+      for (;;) {
+        const part = await reader.read();
+        assertFileAccess();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > MAX_FILE_BYTES) throw new AppError("INVALID_ARGS", "File exceeds the 4 MiB transfer limit.");
+        chunks.push(Buffer.from(part.value));
+      }
+      return Buffer.concat(chunks);
+    } catch (error) {
+      try { await reader.cancel(); } catch (cleanupError) { log("Download cleanup failed", String(cleanupError)); }
+      if (error instanceof AppError) throw error;
+      throw new AppError("UPSTREAM", "Content download body transport failed.");
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  throw new AppError("UPSTREAM", "Content redirect limit exceeded.");
+}
+
+export async function getContainerDrive(containerId: string, beforeRequest?: () => void): Promise<Drive> {
   return graphRequest<Drive>(
     "GET",
     `/storage/fileStorage/containers/${containerId}/drive`,
+    undefined, undefined, getAccessToken, GRAPH_BASE, beforeRequest,
   );
 }
 
@@ -1179,13 +1283,18 @@ export async function listDriveChildren(
 export async function uploadSmallFile(
   driveId: string,
   targetPath: string,
-  content: string,
+  content: string | Buffer,
 ): Promise<DriveItem> {
+  const bytes = typeof content === "string" ? fileBytes(content) : content;
+  if (bytes.length > MAX_FILE_BYTES) throw new AppError("INVALID_ARGS", "File exceeds the 4 MiB transfer limit.");
+  fileId(driveId);
+  const encodedPath = targetPath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
   return graphRequest<DriveItem>(
     "PUT",
-    `/drives/${driveId}/root:${targetPath}:/content`,
+    `/drives/${fileId(driveId)}/root:${encodedPath}:/content`,
     content,
-    { "Content-Type": "text/plain" },
+    { "Content-Type": typeof content === "string" ? "text/plain" : "application/octet-stream" },
+    getAccessToken, GRAPH_BASE, assertFileAccess,
   );
 }
 

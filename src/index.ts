@@ -71,7 +71,7 @@ import { archiveRestoreTool } from "./tools/archive-restore.js";
 import { deleteContainerTool } from "./tools/delete-container.js";
 import { listDeletedContainersTool } from "./tools/list-deleted-containers.js";
 // Content Operations tools
-import { uploadFileTool } from "./tools/upload-file.js";
+import { uploadFileTool, fileMetadataTool, fileDownloadTool, fileListTool, fileReplaceTool, fileDeleteTool } from "./tools/upload-file.js";
 import { createFolderTool } from "./tools/create-folder.js";
 import { searchContentTool } from "./tools/search-content.js";
 import { previewFileTool } from "./tools/preview-file.js";
@@ -163,6 +163,11 @@ const TOOLS: McpTool[] = [
   listDeletedContainersTool,
   // Content Operations (content-plane: gated behind content-access opt-in)
   withContentAccess(uploadFileTool),
+  withContentAccess(fileMetadataTool),
+  withContentAccess(fileDownloadTool),
+  withContentAccess(fileListTool),
+  withContentAccess(fileReplaceTool),
+  withContentAccess(fileDeleteTool),
   withContentAccess(createFolderTool),
   withContentAccess(searchContentTool),
   withContentAccess(previewFileTool),
