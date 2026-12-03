@@ -78,18 +78,3 @@ authentication and confirmation requirements are unchanged.
 ## Cleanup flow
 
 - `project_cleanup`: "Preview cleanup for my current SPE project and ask before deleting anything."
-# Core file CRUDL checks
-
-Use mocked Graph for automated checks; do not mutate live tenant content.
-Verify upload of UTF-8 and base64 bytes (including empty content), metadata by
-stable ID, byte-faithful base64 download and root/folder pagination including
-an empty folder. Replace an existing file with its eTag, then verify a missing
-target does not create and a stale tag reports conflict. Reject blank and
-whitespace-padded wildcard tags before any Graph request. Delete requires
-`confirm=true` and must reject folders.
-
-Revoke content access while authentication, drive lookup or a download redirect
-is awaiting completion: no subsequent content request may occur. An allowed
-redirect must preserve exact bytes without forwarding the Graph bearer token.
-A body stream that emits bytes then fails must report `UPSTREAM`, not partial
-success or `INTERNAL_ERROR`. Downloads above 4 MiB must fail without truncation.
