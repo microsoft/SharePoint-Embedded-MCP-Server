@@ -17,7 +17,7 @@ import { parseRetryAfterMs } from "./http-client.js";
 import { readState, writeState } from "./state.js";
 import { applyProductUserAgent } from "./user-agent.js";
 import { MAX_FILE_BYTES, fileId, fileBytes, assertFileAccess } from "./tools/content-access.js";
-export { MAX_FILE_BYTES, fileId, fileBytes, assertFileAccess } from "./tools/content-access.js";
+export { MAX_FILE_BYTES, fileId, fileBytes, assertFileAccess };
 import type {
   ApplicationPermissionGrant,
   Container,
