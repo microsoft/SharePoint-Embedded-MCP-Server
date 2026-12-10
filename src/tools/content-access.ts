@@ -17,6 +17,32 @@
 
 import { readState, writeState } from "../state.js";
 import type { McpTool, McpToolResult } from "../types.js";
+import { AppError } from "../errors.js";
+
+export const MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+export function assertFileAccess(): void {
+  if (!isContentAccessGranted()) {
+    throw new AppError("FORBIDDEN", "Content access not enabled. Run content_access_grant with confirm=true.");
+  }
+}
+
+export function fileId(value: string): string {
+  if (!value.trim() || /[/\\?#\u0000-\u0020]/.test(value) || value === "." || value === "..") {
+    throw new AppError("INVALID_ARGS", "Invalid stable identifier.");
+  }
+  return encodeURIComponent(value);
+}
+
+export function fileBytes(content: string, encoding: "utf8" | "base64" = "utf8"): Buffer {
+  if (encoding === "base64" && !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(content)) {
+    throw new AppError("INVALID_ARGS", "content must be canonical base64.");
+  }
+  const bytes = Buffer.from(content, encoding);
+  if (encoding === "base64" && bytes.toString("base64") !== content) throw new AppError("INVALID_ARGS", "content must be canonical base64.");
+  if (bytes.length > MAX_FILE_BYTES) throw new AppError("INVALID_ARGS", "File exceeds the 4 MiB transfer limit.");
+  return bytes;
+}
 
 export const grantContentAccessTool: McpTool = {
   name: "content_access_grant",

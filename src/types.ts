@@ -326,7 +326,7 @@ export interface Drive {
  */
 export type DriveItem = Required<Pick<GraphDriveItem, "id">> & {
   name: NonNullable<GraphDriveItem["name"]>;
-} & Pick<GraphDriveItem, "size" | "webUrl" | "lastModifiedDateTime" | "folder" | "file">;
+} & Pick<GraphDriveItem, "size" | "webUrl" | "lastModifiedDateTime" | "folder" | "file" | "eTag">;
 
 export interface UploadSession {
   uploadUrl: string;
