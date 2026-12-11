@@ -15,6 +15,13 @@
       "identifier": "@microsoft/spe-mcp",
       "version": "0.2.0-alpha.5",
       "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "start",
+          "valueHint": "start"
+        }
+      ],
       "transport": {
         "type": "stdio"
       }
