@@ -103,6 +103,38 @@ semantics are unchanged.
 | `content_file_upload` / `content_folder_create` / `content_search` / `content_file_preview` / `content_sharing_manage` / `container_permissions_manage` / `container_archive_restore` / `container_delete` | Container & content operations |
 | `project_cleanup` | Delete provisioned CT + owning app (confirm required) |
 
+### Core file operations
+
+Content access is off by default; enable with `content_access_grant(confirm=true)`
+and revoke with `content_access_revoke`. File requests recheck access after
+authentication, waits and redirects. Graph credentials are not sent to download
+destinations.
+
+`content_file_upload` creates a file at a root/folder path and overwrites an
+existing file at that path. `content` accepts UTF-8 text (default `encoding=utf8`)
+or canonical base64 (`encoding=base64`), including empty files. Transfers are
+limited to **4 MiB decoded bytes**; no resumable transfer is exposed by this tool.
+
+`content_file_metadata_get(driveId,itemId)` returns metadata only, including the
+eTag. `content_file_download(driveId,itemId)` returns exact bytes as base64, not
+a preview. Oversized or interrupted downloads fail; partial bytes are never
+returned as success.
+
+`content_file_replace(driveId,itemId,content,eTag,encoding)` replaces only an
+existing file, with the same text/binary bounds as upload. Supply its current
+eTag; blank/wildcard tags are rejected and stale tags report `CONFLICT`.
+`content_file_delete(driveId,itemId,confirm=true)` deletes one file, with no
+folder recursion or permanent purge.
+
+`content_file_list(driveId,folderId?,nextLink?)` lists up to 100 root or folder
+children per Graph page, including stable IDs and basic metadata. Empty folders
+return an empty array. Pass the returned `nextLink` unchanged with the same
+drive/folder to continue; listing is not search.
+
+Invalid arguments, missing items, denied access, conflicts and upstream failures
+are reported explicitly. These operations retain existing Graph authentication
+and permissions; content opt-in does not grant additional tenant permissions.
+
 **Documentation (grounded via Microsoft Learn MCP)**
 
 | Tool | Description |

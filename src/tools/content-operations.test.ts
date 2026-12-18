@@ -7,7 +7,8 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-vi.mock("../graph-client.js", () => ({
+vi.mock("../graph-client.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../graph-client.js")>(),
   getContainerDrive: vi.fn(),
   getDriveItem: vi.fn(),
   uploadSmallFile: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock("../state.js", () => ({
 }));
 
 import * as graph from "../graph-client.js";
-import { uploadFileTool } from "../tools/upload-file.js";
+import { uploadFileTool, fileDeleteTool, fileReplaceTool, fileDownloadTool } from "../tools/upload-file.js";
 import { createFolderTool } from "../tools/create-folder.js";
 import { searchContentTool } from "../tools/search-content.js";
 import { previewFileTool } from "../tools/preview-file.js";
@@ -43,6 +44,38 @@ beforeEach(() => {
   vi.clearAllMocks();
   for (const k of Object.keys(stateStore)) delete stateStore[k];
   stateStore.contentAccessGranted = true;
+});
+
+describe("stable-ID file tool gates", () => {
+  it("uploads binary content without changing bytes", async () => {
+    vi.mocked(graph.getContainerDrive).mockResolvedValue({ id: "d1" });
+    vi.mocked(graph.uploadSmallFile).mockResolvedValue({ id: "i1", name: "binary.bin", size: 3 });
+    const result = await uploadFileTool.handler({ containerId: "c1", fileName: "binary.bin", content: "AP+A", encoding: "base64" });
+    expect(result.isError).toBeFalsy();
+    expect(graph.uploadSmallFile).toHaveBeenCalledWith("d1", "/binary.bin", Buffer.from([0, 255, 128]));
+  });
+  it("requires explicit deletion confirmation before any Graph effect", async () => {
+    const result = await fileDeleteTool.handler({ driveId: "d1", itemId: "i1" });
+    expect(result.structuredContent).toMatchObject({ error: { code: "CONFIRMATION_REQUIRED" } });
+  });
+  it("rejects padded wildcard replacement before Graph", async () => {
+    const result = await fileReplaceTool.handler({ driveId: "d1", itemId: "i1", content: "x", eTag: "  *  " });
+    expect(result.structuredContent).toMatchObject({ error: { code: "INVALID_ARGS" } });
+  });
+  it("denies downloads when content access is revoked", async () => {
+    stateStore.contentAccessGranted = false;
+    const result = await fileDownloadTool.handler({ driveId: "d1", itemId: "i1" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Content access not enabled");
+  });
+  it("rechecks upload consent after drive lookup", async () => {
+    vi.mocked(graph.getContainerDrive).mockImplementationOnce(async () => {
+      stateStore.contentAccessGranted = false;
+      return { id: "d1" };
+    });
+    expect((await uploadFileTool.handler({ containerId: "c1", fileName: "f.txt", content: "x" })).isError).toBe(true);
+    expect(graph.uploadSmallFile).not.toHaveBeenCalled();
+  });
 });
 
 // ─── content_file_upload ────────────────────────────────────────────────────────
