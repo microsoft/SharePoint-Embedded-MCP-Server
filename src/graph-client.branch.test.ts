@@ -18,7 +18,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
   vi.spyOn(console, "error").mockImplementation(() => {});
   mocks.token.mockResolvedValue("synthetic-token");
-  mocks.readState.mockReturnValue({});
+  mocks.readState.mockReturnValue({ contentAccessGranted: true });
 });
 afterEach(() => {
   vi.useRealTimers();
