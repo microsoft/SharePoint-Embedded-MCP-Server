@@ -25,6 +25,13 @@ import {
   getSignedInUser,
   desiredGraphResourceAccess,
   LOCAL_SPA_REDIRECT_URI,
+  downloadFile,
+  replaceFile,
+  deleteFile,
+  listFilePage,
+  fileBytes,
+  getContainerDrive,
+  assertFileAccess,
 } from "./graph-client.js";
 import {
   __testing as userAgentTesting,
@@ -125,6 +132,120 @@ afterEach(() => {
   userAgentTesting.reset();
   vi.restoreAllMocks(); // restores the console.error spy
   globalThis.fetch = realFetch; // restore the directly-mutated global fetch
+});
+
+describe("core file transfers", () => {
+  beforeEach(() => { stateStore.contentAccessGranted = true; });
+
+  it("rechecks access after a transient retry wait", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValueOnce(errResponse(503, "retry"));
+    const result = getContainerDrive("container", assertFileAccess);
+    const assertion = expect(result).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await vi.advanceTimersByTimeAsync(1);
+    stateStore.contentAccessGranted = false;
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it("rechecks download access after throttling", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "1" } }));
+    const assertion = expect(downloadFile("drive", "item")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await vi.advanceTimersByTimeAsync(1);
+    stateStore.contentAccessGranted = false;
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it.each(["", "   ", "*", "  *  "])("rejects eTag %j before any request", async (etag) => {
+    await expect(replaceFile("drive", "item", Buffer.from("new"), etag)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("replaces by item ID with a normalized conditional tag", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "item", name: "file", file: {} }))
+      .mockResolvedValueOnce(okResponse({ id: "item", name: "file" }));
+    await replaceFile("drive", "item", Buffer.from([0, 255]), '  "tag"  ');
+    expect(fetchMock.mock.calls[1][0]).toContain("/items/item/content");
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: "PUT", headers: { "If-Match": '"tag"' }, body: Buffer.from([0, 255]) });
+  });
+
+  it("does not create when replacement target is missing", async () => {
+    fetchMock.mockResolvedValueOnce(errResponse(404, "missing"));
+    await expect(replaceFile("drive", "missing", Buffer.from("new"), '"tag"')).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps stale replacement tags to conflict", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "item", name: "f", file: {} }))
+      .mockResolvedValueOnce(errResponse(412, "stale"));
+    await expect(replaceFile("drive", "item", Buffer.from("new"), '"tag"')).rejects.toMatchObject({ code: "CONFLICT" });
+  });
+
+  it("downloads exact redirected bytes without Graph credentials", async () => {
+    const bytes = new Uint8Array([0, 255, 128, 13, 10]);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: "https://download.example/file" } }))
+      .mockResolvedValueOnce(new Response(bytes));
+    expect(await downloadFile("drive", "item")).toEqual(Buffer.from(bytes));
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ redirect: "manual", headers: { Authorization: "Bearer test-token" } });
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ redirect: "manual", headers: {} });
+  });
+
+  it("blocks redirected requests when access is revoked during the Graph wait", async () => {
+    fetchMock.mockImplementationOnce(async () => {
+      stateStore.contentAccessGranted = false;
+      return new Response(null, { status: 302, headers: { Location: "https://download.example/file" } });
+    });
+    await expect(downloadFile("drive", "item")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports interrupted bodies as UPSTREAM, never partial success", async () => {
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) controller.enqueue(new Uint8Array([1, 2]));
+        else controller.error(new Error("connection interrupted"));
+      },
+    });
+    fetchMock.mockResolvedValueOnce(new Response(stream));
+    await expect(downloadFile("drive", "item")).rejects.toMatchObject({ code: "UPSTREAM" });
+  });
+
+  it("rejects oversized downloads and invalid base64 explicitly", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("x", { headers: { "Content-Length": "4194305" } }));
+    await expect(downloadFile("drive", "item")).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    expect(() => fileBytes("???", "base64")).toThrow("canonical base64");
+  });
+
+  it("lists empty folders and follows only same-folder Graph pagination", async () => {
+    const next = "https://graph.microsoft.com/v1.0/drives/drive/items/folder/children?$skiptoken=abc";
+    fetchMock.mockResolvedValueOnce(okResponse({ value: [], "@odata.nextLink": next }))
+      .mockResolvedValueOnce(okResponse({ value: [{ id: "i", name: "f" }] }));
+    expect(await listFilePage("drive", "folder")).toEqual({ value: [], "@odata.nextLink": next });
+    expect((await listFilePage("drive", "folder", next)).value[0].id).toBe("i");
+    await expect(listFilePage("drive", "folder", "https://other.example/")).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects folder deletion without mutation", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "folder", name: "folder", folder: {} }));
+    await expect(deleteFile("drive", "folder")).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("deletes one identified file without purge or recursion", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({ id: "item", name: "f", file: {} }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await deleteFile("drive", "item");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://graph.microsoft.com/v1.0/drives/drive/items/item");
+    expect(fetchMock.mock.calls[1][1].method).toBe("DELETE");
+  });
 });
 
 describe("request attribution", () => {

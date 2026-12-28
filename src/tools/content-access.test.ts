@@ -33,6 +33,7 @@ import {
   isContentAccessGranted,
   requireContentAccess,
   withContentAccess,
+  assertFileAccess,
 } from "../tools/content-access.js";
 import { uploadFileTool } from "../tools/upload-file.js";
 import type { McpTool } from "../types.js";
@@ -109,6 +110,6 @@ describe("real content tool enforcement (upload)", () => {
     const result = await wrapped.handler({ containerId: "c1", fileName: "a.txt", content: "hi" });
     expect(result.isError).toBeFalsy();
     expect(result.content[0].text).toContain("File Uploaded");
-    expect(graph.getContainerDrive).toHaveBeenCalledWith("c1");
+    expect(graph.getContainerDrive).toHaveBeenCalledWith("c1", assertFileAccess);
   });
 });

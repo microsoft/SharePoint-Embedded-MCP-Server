@@ -92,11 +92,24 @@ describe("MCP protocol-level e2e (spawned dist/cli.js start)", () => {
     // Spot-check a stable, well-known tool exists.
     const names = tools.map((t) => t.name);
     expect(names).toContain("container_list");
+    for (const name of ["content_file_metadata_get", "content_file_download", "content_file_replace", "content_file_delete", "content_file_list"]) {
+      expect(names).toContain(name);
+    }
 
     // Destructive tool carries destructiveHint:true via annotations.
     const del = tools.find((t) => t.name === "container_delete");
     expect(del).toBeDefined();
     expect(del?.annotations?.destructiveHint).toBe(true);
+    expect(tools.find((t) => t.name === "content_file_delete")?.annotations?.destructiveHint).toBe(true);
+  });
+
+  it("rejects a padded wildcard replacement over the protocol", async () => {
+    const res = await client.callTool({
+      name: "content_file_replace",
+      arguments: { driveId: "d1", itemId: "i1", content: "x", eTag: "  *  " },
+    }, undefined, { timeout: CALL_TIMEOUT_MS });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({ error: { code: "INVALID_ARGS" } });
   });
 
   // (c) tools/call happy path on a SAFE, no-network tool. content_access_grant
